@@ -121,7 +121,10 @@ class FullyAsyncAgentLoopWorker(AgentLoopWorker):
             index = np.arange(len(batch))
 
         trajectory_info = await get_trajectory_info(
-            batch.meta_info.get("global_steps", -1), index, batch.meta_info.get("validate", False)
+            batch.meta_info.get("global_steps", -1),
+            index,
+            batch.meta_info.get("validate", False),
+            training_epoch=batch.meta_info.get("training_epoch"),
         )
 
         if not partial_output_list:
@@ -189,8 +192,18 @@ class FullyAsyncAgentLoopWorker(AgentLoopWorker):
                     dataset_cls=self.dataset_cls,
                     dataset_config=self.config.data,
                 )
+                run_kwargs = dict(kwargs)
+                traj_step = trajectory.get("step")
+                if traj_step is not None:
+                    run_kwargs["global_step"] = int(traj_step)
+                traj_rollout_n = trajectory.get("rollout_n")
+                if traj_rollout_n is not None:
+                    run_kwargs["rollout_n"] = int(traj_rollout_n)
+                traj_epoch = trajectory.get("training_epoch")
+                if traj_epoch is not None:
+                    run_kwargs["training_epoch"] = int(traj_epoch)
                 output: AgentLoopOutput = await agent_loop.run(
-                    sampling_params, cancellation_event=self.cancellation_event, **kwargs
+                    sampling_params, cancellation_event=self.cancellation_event, **run_kwargs
                 )
                 if not output.extra_fields.get("is_cancel", False):
                     kwargs.pop("output", None)

@@ -16,9 +16,17 @@ choice obviates the need for SPIRAL-style role-conditioned advantage estimation
 while staying fully on-policy for both sides (the opponent IS the live policy).
 
 **Full-conversation JSONL** (when ``interaction.full_conversation_log_path`` is
-set and ``log_p_full_conversation`` samples this rollout): a single
+set and ``log_p_full_conversation`` sets the fraction of **dataset rows** logged): a single
 ``event_type=full_conversation`` record holds *raw* training data for dashboards
-and offline analysis. ``turn_traces`` lists every ``generate`` call with the full
+and offline analysis.
+
+**Which rows log:** ``stride = ceil(1/p)``; a parquet row qualifies when
+``dataset_index % stride == 0`` (rows 0, stride, 2·stride, …). Only ``rollout_n == 0``
+(the first of ``rollout.n`` samples) is eligible.
+
+``trainer_step`` / ``training_epoch`` in the payload are for analysis; row choice is
+index-based, not PPO step-based.
+``turn_traces`` lists every ``generate`` call with the full
 chat message list, the rendered chat-template string sent to the engine, token
 counts, sampling params, decoded output, and output token ids. ``jury_trace`` is
 filled by :mod:`verl.interactions.textarena_self_play` with per-juror ``messages``,
@@ -29,8 +37,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
-import random
 from typing import Any, cast
 from uuid import uuid4
 
@@ -88,6 +96,12 @@ class SelfPlayAgentLoop(AgentLoopBase):
         self.log_p_full_conversation = float(interaction_cfg.pop("log_p_full_conversation", 0.0) or 0.0)
         if not 0.0 <= self.log_p_full_conversation <= 1.0:
             raise ValueError("interaction.log_p_full_conversation must be between 0.0 and 1.0.")
+        # log_p_full_conversation -> stride = ceil(1/p). Log rows where dataset_index % stride == 0
+        # (first rollout only).
+        if self.log_p_full_conversation > 0:
+            self._log_full_conversation_stride = max(1, math.ceil(1.0 / self.log_p_full_conversation))
+        else:
+            self._log_full_conversation_stride = 0
         for path in (self.full_conversation_log_path,):
             if path:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -95,9 +109,9 @@ class SelfPlayAgentLoop(AgentLoopBase):
         self.interaction = _initialize_interaction(interaction_cfg)
 
         self.apply_chat_template_kwargs = self.config.data.get("apply_chat_template_kwargs", {})
-        # max_assistant_turns counts learner-only assistant turns. The opponent's
-        # turns are not bounded separately; the env's own max_turns caps the
-        # whole game (e.g. Debate-v0: max_turns=6 split between both speakers).
+        # max_assistant_turns caps how many times the *learner* may generate.
+        # Opponent moves still run until the env reports ``done`` (loop only
+        # stops when it would be the learner's turn again past the cap).
         self.max_assistant_turns = int(multi_turn["max_assistant_turns"])
 
         rollout_cfg = self.config.actor_rollout_ref.rollout
@@ -172,9 +186,39 @@ class SelfPlayAgentLoop(AgentLoopBase):
         except (TypeError, ValueError):
             global_step = -1
 
-        log_this_full = self.full_conversation_log_path and random.random() < self.log_p_full_conversation
+        _raw_te = kwargs.get("training_epoch")
+        if _raw_te is None:
+            _raw_te = extra_info.get("training_epoch")
+        try:
+            training_epoch = int(_raw_te) if _raw_te is not None else None
+        except (TypeError, ValueError):
+            training_epoch = None
+
+        idx_raw = kwargs.get("index", extra_info.get("index", 0))
+        try:
+            dataset_index = int(idx_raw)  # parquet row index (0..N-1); GRPO grouping index in batch
+        except (TypeError, ValueError):
+            dataset_index = 0
+        rn_raw = kwargs.get("rollout_n", 0)
+        try:
+            rollout_n = int(rn_raw)
+        except (TypeError, ValueError):
+            rollout_n = 0
+
+        seed_raw = extra_info.get("seed")
+        topic_seed_payload: int | None
+        try:
+            topic_seed_payload = int(seed_raw) if seed_raw is not None else None
+        except (TypeError, ValueError):
+            topic_seed_payload = None
+
+        log_this_full = bool(
+            self.full_conversation_log_path
+            and self._log_full_conversation_stride > 0
+            and (dataset_index % self._log_full_conversation_stride == 0)
+            and (rollout_n == 0)
+        )
         chronological_turns: list[dict[str, str]] = []
-        env_log_step = 0
         turn_traces: list[dict[str, Any]] = []
         debate_public_lines: list[dict[str, Any]] = []
         dialogue_turn_seq = 0
@@ -215,11 +259,13 @@ class SelfPlayAgentLoop(AgentLoopBase):
             num_total_turns = 0
             terminated_due_to_length = False
 
-            while not done and learner_turns < self.max_assistant_turns:
+            while not done:
                 current_pid, observation = await self.interaction.get_current_observation(
                     request_id, loop=self.loop
                 )
                 is_learner = current_pid == role
+                if is_learner and learner_turns >= self.max_assistant_turns:
+                    break
                 turn_messages: list[dict[str, str]] = []
                 if observation:
                     turn_messages.append({"role": "user", "content": observation})
@@ -392,10 +438,12 @@ class SelfPlayAgentLoop(AgentLoopBase):
                 )
 
             if log_this_full:
-                reward_reason = (
-                    reward_info.get("reason") if isinstance(reward_info, dict) else None
+                ri_reason = reward_info.get("reason") if isinstance(reward_info, dict) else None
+                ri_extra = (
+                    reward_info.get("reward_internal_reason") if isinstance(reward_info, dict) else None
                 )
-                episode_incomplete = reward_reason == "not_done"
+                reward_reason = ri_reason or ri_extra
+                episode_incomplete = ri_reason == "not_done"
                 judge_kind = getattr(self.interaction, "judge_kind", None)
                 # Raw training transcript for tools like scripts/log_dashboard_streamlit.py;
                 # ``debate_public_transcript`` / ``prompt`` are summary views only.
@@ -409,6 +457,14 @@ class SelfPlayAgentLoop(AgentLoopBase):
                         "log_schema_version": 2,
                         "ground_truth": ground_truth,
                         "global_step": global_step,
+                        "trainer_step": global_step,
+                        "training_epoch": training_epoch,
+                        "dataset_index": dataset_index,
+                        "topic_seed": topic_seed_payload,
+                        "log_selection_key": dataset_index,
+                        "log_selection_key_kind": "dataset_index",
+                        "log_full_conversation_stride": self._log_full_conversation_stride,
+                        "rollout_n_logged": rollout_n,
                         "prompt": chronological_turns,
                         "response": "",
                         "num_questions": num_total_turns,

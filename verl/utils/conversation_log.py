@@ -15,9 +15,13 @@
 """Append-only JSONL logging for rollout / interaction transcripts.
 
 Each line is a JSON object. Self-play debate ``full_conversation`` rows (see
-``log_schema_version`` in the payload) store raw policy and jury API payloads;
+``log_schema_version`` in the payload) store raw policy and jury API payloads,
+``trainer_step`` (PPO ``global_steps``), and related fields;
 UIs should summarize rather than treating ``prompt`` / ``debate_public_transcript``
 as the only source of truth.
+
+Top-level ``timestamp`` is UTC RFC 3339 with a ``Z`` suffix; ``timestamp_unix`` is
+``time.time()`` seconds (float) for stable sorting and correlation with other tools.
 """
 
 from __future__ import annotations
@@ -25,10 +29,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from datetime import UTC, datetime
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "DEBUG"))
+
+
+def _utc_rfc3339_z(*, timespec: str = "microseconds") -> str:
+    """UTC wall time as RFC 3339 with ``Z`` (e.g. ``2026-05-05T13:40:16.641724Z``)."""
+    return datetime.now(UTC).isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 def append_log_entry(
@@ -42,15 +52,17 @@ def append_log_entry(
     if not conversation_log_path:
         return
     entry = {
-        "timestamp": datetime.now(UTC).isoformat(),
+        "timestamp": _utc_rfc3339_z(),
+        "timestamp_unix": time.time(),
         "item_id": item_id,
         "request_id": request_id,
         "source": source,
         "event_type": event_type,
         **payload,
     }
+    line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
     try:
         with open(conversation_log_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+            f.write(line)
     except Exception:
         logger.exception("Failed to append conversation log to %s", conversation_log_path)

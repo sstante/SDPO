@@ -1629,8 +1629,9 @@ class RayPPOTrainer:
 
                 gen_batch = self._get_gen_batch(batch)
 
-                # pass global_steps to trace
+                # pass global_steps + training epoch into rollout (agent loop / JSONL)
                 gen_batch.meta_info["global_steps"] = self.global_steps
+                gen_batch.meta_info["training_epoch"] = int(epoch)
                 gen_batch_output = gen_batch.repeat(
                     repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True
                 )

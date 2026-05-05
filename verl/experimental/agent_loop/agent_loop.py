@@ -470,14 +470,21 @@ class AgentLoopWorker:
         else:
             traced_indices = set(range(len(batch)))
 
-        trajectory_info = await get_trajectory_info(
-            batch.meta_info.get("global_steps", -1), index.tolist(), batch.meta_info.get("validate", False)
-        )
+        if "_agent_loop_trajectory_info" in batch.non_tensor_batch:
+            trajectory_info = list(batch.non_tensor_batch["_agent_loop_trajectory_info"])
+        else:
+            trajectory_info = await get_trajectory_info(
+                batch.meta_info.get("global_steps", -1),
+                index.tolist(),
+                batch.meta_info.get("validate", False),
+                training_epoch=batch.meta_info.get("training_epoch"),
+            )
 
+        _traj_skip_keys = {"_agent_loop_trajectory_info"}
         tasks = []
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
-            kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items()}
+            kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k not in _traj_skip_keys}
             tasks.append(
                 asyncio.create_task(
                     self._run_agent_loop(sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
@@ -520,7 +527,17 @@ class AgentLoopWorker:
                 dataset_cls=self.dataset_cls,
                 dataset_config=self.config.data,
             )
-            output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+            run_kwargs = dict(kwargs)
+            traj_step = trajectory.get("step")
+            if traj_step is not None:
+                run_kwargs["global_step"] = int(traj_step)
+            traj_rollout_n = trajectory.get("rollout_n")
+            if traj_rollout_n is not None:
+                run_kwargs["rollout_n"] = int(traj_rollout_n)
+            traj_epoch = trajectory.get("training_epoch")
+            if traj_epoch is not None:
+                run_kwargs["training_epoch"] = int(traj_epoch)
+            output: AgentLoopOutput = await agent_loop.run(sampling_params, **run_kwargs)
             return await self._agent_loop_postprocess(output, **kwargs)
 
     async def _agent_loop_postprocess(self, output, **kwargs) -> _InternalAgentLoopOutput:
@@ -841,26 +858,52 @@ class AgentLoopWorker:
         )
 
 
-async def get_trajectory_info(step, index, validate):
-    """Get trajectory info.
+def make_trajectory_info_list(
+    step: int,
+    index: list[Any],
+    validate: bool,
+    training_epoch: int | None = None,
+) -> list[dict[str, Any]]:
+    """Build per-row trajectory metadata (rollout_n within a repeated batch).
 
-    Args:
-        step (int): global steps in the trainer.
-        index (list): form datastore extra_info.index column.
-        validate (bool): whether is a validate step.
-
-    Returns:
-        list: trajectory.
+    ``rollout_n`` must be computed on the **full** post-``repeat(interleave=True)`` batch.
+    Computing it independently on each Ray worker chunk resets the counter at chunk
+    boundaries and breaks GRPO / logging that keys off ``rollout_n == 0``.
     """
-    trajectory_info = []
+    trajectory_info: list[dict[str, Any]] = []
     rollout_n = 0
     for i in range(len(index)):
         if i > 0 and index[i - 1] == index[i]:
             rollout_n += 1
         else:
             rollout_n = 0
-        trajectory_info.append({"step": step, "sample_index": index[i], "rollout_n": rollout_n, "validate": validate})
+        entry: dict[str, Any] = {
+            "step": step,
+            "sample_index": index[i],
+            "rollout_n": rollout_n,
+            "validate": validate,
+        }
+        if training_epoch is not None:
+            entry["training_epoch"] = int(training_epoch)
+        trajectory_info.append(entry)
     return trajectory_info
+
+
+async def get_trajectory_info(step, index, validate, training_epoch=None):
+    """Get trajectory info.
+
+    Args:
+        step (int): global steps in the trainer.
+        index (list): form datastore extra_info.index column.
+        validate (bool): whether is a validate step.
+        training_epoch (int | None): 0-based PPO training epoch when available.
+
+    Returns:
+        list: trajectory.
+    """
+    if not isinstance(index, list):
+        index = index.tolist() if hasattr(index, "tolist") else list(index)
+    return make_trajectory_info_list(step, index, validate, training_epoch)
 
 
 class AgentLoopManager:
@@ -970,6 +1013,18 @@ class AgentLoopManager:
         self.wake_up()
         if self.reward_model_manager:
             self.reward_model_manager.wake_up()
+
+        if "index" in prompts.non_tensor_batch:
+            full_index = prompts.non_tensor_batch["index"].tolist()
+        else:
+            full_index = list(range(len(prompts)))
+        traj_column = make_trajectory_info_list(
+            prompts.meta_info.get("global_steps", -1),
+            full_index,
+            prompts.meta_info.get("validate", False),
+            prompts.meta_info.get("training_epoch"),
+        )
+        prompts.non_tensor_batch["_agent_loop_trajectory_info"] = np.asarray(traj_column, dtype=object)
 
         chunkes = prompts.chunk(len(self.agent_loop_workers))
         outputs = ray.get(

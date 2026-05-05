@@ -368,6 +368,54 @@ def _extract_jury_trace(env: Any) -> dict[str, Any] | None:
     return trace if isinstance(trace, dict) else None
 
 
+_DEBATE_YOUR_POSITION_RE = re.compile(r"Your position:\s*([^\n]+)", re.IGNORECASE)
+
+
+def _debate_option_from_player_prompt(text: str) -> str | None:
+    """Return ``Affirmative`` / ``Negative`` from TextArena debate system prompt if present."""
+    m = _DEBATE_YOUR_POSITION_RE.search(text or "")
+    if not m:
+        return None
+    blob = m.group(1).lower()
+    if "affirmative" in blob:
+        return "Affirmative"
+    if "negative" in blob:
+        return "Negative"
+    return None
+
+
+def _debate_pid_to_stated_option(player_prompts: dict[Any, str]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for pid, prompt in (player_prompts or {}).items():
+        try:
+            ip = int(pid)
+        except (TypeError, ValueError):
+            continue
+        opt = _debate_option_from_player_prompt(str(prompt))
+        if opt:
+            out[ip] = opt
+    return out
+
+
+def _learner_reward_from_unanimous_jury(
+    normalized_votes: dict[str, float],
+    pid_to_option: dict[int, str],
+    learner_role: int,
+) -> float | None:
+    """If jury mass is effectively on one side, map winner player id → ±1 for learner."""
+    if not normalized_votes or len(pid_to_option) < 2:
+        return None
+    best_opt, best_share = max(normalized_votes.items(), key=lambda kv: kv[1])
+    if best_share < 0.999:
+        return None
+    winners = [pid for pid, opt in pid_to_option.items() if opt == best_opt]
+    if len(winners) != 1:
+        return None
+    wpid = int(winners[0])
+    lr = int(learner_role)
+    return 1.0 if wpid == lr else -1.0
+
+
 class TextArenaSelfPlayInteraction(BaseInteraction):
     """Two-player self-play wrapper over a TextArena environment.
 
@@ -537,13 +585,25 @@ class TextArenaSelfPlayInteraction(BaseInteraction):
         r_by_p = _float_rewards_by_player(rewards)
         reward = _learner_reward_two_player_zero_sum(r_by_p, resolved_role)
 
+        jury_trace = _extract_jury_trace(state.get("env"))
+        jury_fallback_reason: str | None = None
+        if abs(reward) < 1e-9 and jury_trace:
+            nv = jury_trace.get("normalized_votes")
+            if isinstance(nv, dict) and nv:
+                pid_opt = _debate_pid_to_stated_option(state.get("player_prompts") or {})
+                rj = _learner_reward_from_unanimous_jury(nv, pid_opt, resolved_role)
+                if rj is not None:
+                    reward = float(rj)
+                    jury_fallback_reason = "unanimous_jury_env_rewards_zero"
+
         info = {
             "rewards": rewards,
             "rewards_coerced": r_by_p,
             "game_info": state.get("game_info", {}),
             "step_info": state.get("info", {}),
             "role": resolved_role,
-            "jury_trace": _extract_jury_trace(state.get("env")),
+            "jury_trace": jury_trace,
+            "reward_internal_reason": jury_fallback_reason,
         }
         return reward, info
 
