@@ -202,7 +202,11 @@ class vLLMHttpServer:
 
         self.config: RolloutConfig = omega_conf_to_dataclass(config)
         self.model_config: HFModelConfig = omega_conf_to_dataclass(model_config, dataclass_type=HFModelConfig)
-        self.config.max_model_len = get_max_position_embeddings(self.model_config.hf_config)
+        hf_max_len = get_max_position_embeddings(self.model_config.hf_config)
+        configured = self.config.max_model_len
+        self.config.max_model_len = (
+            min(int(configured), int(hf_max_len)) if configured is not None else int(hf_max_len)
+        )
         self.rollout_mode = rollout_mode
         self.workers = workers
 

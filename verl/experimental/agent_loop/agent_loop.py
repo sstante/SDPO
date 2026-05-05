@@ -54,6 +54,14 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _truncate(ids: list[int] | list[list[int]], max_len: int, side: str) -> list[int] | list[list[int]]:
+    if not ids:
+        return ids
+    if isinstance(ids[0], int):
+        return ids[-max_len:] if side == "left" else ids[:max_len]
+    return [i[-max_len:] if side == "left" else i[:max_len] for i in ids]
+
+
 class AsyncLLMServerManager:
     """
     A class to manage multiple OpenAI compatible LLM servers. This class provides
@@ -539,10 +547,17 @@ class AgentLoopWorker:
         # - position_ids: sequential positions for tokens, starting at 0
         #   e.g., [0,0,0,0,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,0,0,0,0]
 
-        # TODO(wuxibin): remove padding and use tensordict.
+        truncation_side = getattr(self.tokenizer, "truncation_side", "right")
+
         self.tokenizer.padding_side = "left"
         prompt_output = self.tokenizer.pad(
-            {"input_ids": output.prompt_ids},
+            {
+                "input_ids": _truncate(
+                    output.prompt_ids,
+                    self.config.actor_rollout_ref.rollout.prompt_length,
+                    side=truncation_side,
+                )
+            },
             padding="max_length",
             max_length=self.config.actor_rollout_ref.rollout.prompt_length,
             return_tensors="pt",
@@ -553,8 +568,17 @@ class AgentLoopWorker:
             prompt_output["attention_mask"] = prompt_output["attention_mask"].unsqueeze(0)
 
         self.tokenizer.padding_side = "right"
+        # ``max_length`` alone does not truncate in HuggingFace; without this,
+        # multi-turn trajectories longer than ``response_length`` keep variable
+        # width and ``DataProto.concat`` fails across agent-loop workers.
         response_output = self.tokenizer.pad(
-            {"input_ids": output.response_ids},
+            {
+                "input_ids": _truncate(
+                    output.response_ids,
+                    self.config.actor_rollout_ref.rollout.response_length,
+                    side="right",
+                )
+            },
             padding="max_length",
             max_length=self.config.actor_rollout_ref.rollout.response_length,
             return_tensors="pt",
@@ -565,7 +589,13 @@ class AgentLoopWorker:
             response_output["attention_mask"] = response_output["attention_mask"].unsqueeze(0)
 
         response_mask_output = self.tokenizer.pad(
-            {"input_ids": output.response_mask},
+            {
+                "input_ids": _truncate(
+                    output.response_mask,
+                    self.config.actor_rollout_ref.rollout.response_length,
+                    side="right",
+                )
+            },
             padding="max_length",
             max_length=self.config.actor_rollout_ref.rollout.response_length,
             return_tensors="pt",
@@ -576,8 +606,10 @@ class AgentLoopWorker:
 
         response_logprobs = None
         if output.response_logprobs is not None:
-            pad_size = self.config.actor_rollout_ref.rollout.response_length - len(output.response_logprobs)
-            response_logprobs = torch.tensor(output.response_logprobs + [0.0] * pad_size).unsqueeze(0)
+            max_rl = self.config.actor_rollout_ref.rollout.response_length
+            rp = list(output.response_logprobs)[:max_rl]
+            pad_size = max_rl - len(rp)
+            response_logprobs = torch.tensor(rp + [0.0] * pad_size).unsqueeze(0)
 
         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]
         attention_mask = torch.cat([prompt_output["attention_mask"], response_output["attention_mask"]], dim=1)

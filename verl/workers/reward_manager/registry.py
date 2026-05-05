@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+import os
 from typing import Callable
 
 from verl.workers.reward_manager.abstract import AbstractRewardManager
@@ -19,6 +21,28 @@ from verl.workers.reward_manager.abstract import AbstractRewardManager
 __all__ = ["register", "get_reward_manager_cls"]
 
 REWARD_MANAGER_REGISTRY: dict[str, type[AbstractRewardManager]] = {}
+
+
+def _same_class_from_reloaded_file(old: type, new: type) -> bool:
+    """True if ``new`` is a repeat registration of ``old`` from the same source file.
+
+    ``load_module`` in training often re-execs the same ``.py`` path under a new
+    dynamic module name, producing a distinct class object with the same
+    ``__qualname__``. Treat that as an idempotent re-register, not a conflict.
+    """
+    if old is new:
+        return True
+    if old.__qualname__ != new.__qualname__:
+        return False
+    try:
+        old_path = inspect.getfile(old)
+        new_path = inspect.getfile(new)
+    except (TypeError, OSError):
+        return False
+    try:
+        return os.path.samefile(old_path, new_path)
+    except OSError:
+        return os.path.abspath(old_path) == os.path.abspath(new_path)
 
 
 def register(name: str) -> Callable[[type[AbstractRewardManager]], type[AbstractRewardManager]]:
@@ -31,6 +55,9 @@ def register(name: str) -> Callable[[type[AbstractRewardManager]], type[Abstract
 
     def decorator(cls: type[AbstractRewardManager]) -> type[AbstractRewardManager]:
         if name in REWARD_MANAGER_REGISTRY and REWARD_MANAGER_REGISTRY[name] != cls:
+            if _same_class_from_reloaded_file(REWARD_MANAGER_REGISTRY[name], cls):
+                REWARD_MANAGER_REGISTRY[name] = cls
+                return cls
             raise ValueError(
                 f"Reward manager {name} has already been registered: {REWARD_MANAGER_REGISTRY[name]} vs {cls}"
             )
