@@ -30,6 +30,7 @@ import getpass
 import logging
 import os
 from dataclasses import asdict
+from pathlib import Path
 from types import MethodType
 from typing import Any, Generator
 
@@ -40,10 +41,13 @@ import torch.distributed
 import zmq
 import zmq.asyncio
 from filelock import FileLock
+from safetensors.torch import load_file
 from torch.distributed.device_mesh import DeviceMesh
 from vllm.config import LoRAConfig
 
+from verl.utils.device import get_torch_device
 from verl.utils.ray_utils import get_event_loop
+from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
 
 try:
     from vllm.worker.worker_base import WorkerWrapperBase
@@ -291,6 +295,52 @@ class vLLMAsyncRollout(BaseRollout):
             else:
                 logger.info("Loading standard weights (non-FP8, async)")
                 model.load_weights(weights)
+
+    def sync_load_weights_from_hf_dir(self, hf_dir: str) -> None:
+        """Reload vLLM weights from a HuggingFace export under ``hf_dir`` (safetensors or pytorch_model.bin).
+
+        Used to refresh a frozen opponent server from on-disk actor checkpoints. Only
+        ``tensor_parallel_size == 1`` is supported; larger TP needs a different loader.
+        """
+        if self.config.tensor_model_parallel_size != 1:
+            logger.warning(
+                "[vLLMAsyncRollout] sync_load_weights_from_hf_dir skipped (tensor_parallel_size=%s != 1)",
+                self.config.tensor_model_parallel_size,
+            )
+            return
+
+        hf_path = Path(hf_dir)
+        if not hf_path.is_dir():
+            raise FileNotFoundError(f"HF weight dir does not exist: {hf_dir}")
+
+        model_runner = self.inference_engine.worker.model_runner
+        model = model_runner.model
+        patch_vllm_moe_model_weight_loader(model)
+        device = get_torch_device().current_device()
+
+        def weight_iter():
+            st_files = sorted(hf_path.glob("*.safetensors"))
+            if st_files:
+                for p in st_files:
+                    for k, v in load_file(str(p)).items():
+                        yield k, v.to(device, non_blocking=True)
+                return
+            bin_f = hf_path / "pytorch_model.bin"
+            if bin_f.is_file():
+                try:
+                    blob = torch.load(str(bin_f), map_location="cpu", weights_only=True)
+                except TypeError:
+                    blob = torch.load(str(bin_f), map_location="cpu")
+                for k, v in blob.items():
+                    yield k, v.to(device, non_blocking=True)
+                return
+            raise FileNotFoundError(f"No *.safetensors or pytorch_model.bin in {hf_dir}")
+
+        if is_fp8_model(model_runner.vllm_config):
+            load_quanted_weights(weight_iter(), model_runner)
+        else:
+            model.load_weights(weight_iter())
+        logger.info("vLLM worker loaded HF weights from %s (opponent refresh)", hf_dir)
 
     def generate_sequences(self, prompts: DataProto) -> DataProto:
         """Batch generate sequences in sync mode.

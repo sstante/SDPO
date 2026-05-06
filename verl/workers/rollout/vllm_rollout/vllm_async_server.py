@@ -554,6 +554,10 @@ class vLLMHttpServer:
             token_ids=token_ids, log_probs=log_probs, routed_experts=routed_experts, stop_reason=stop_reason
         )
 
+    async def reload_opponent_weights_from_hf(self, hf_dir: str) -> None:
+        """Reload all vLLM workers for this server from a local HuggingFace weight directory."""
+        await asyncio.gather(*[worker.sync_load_weights_from_hf_dir.remote(hf_dir) for worker in self.workers])
+
     async def wake_up(self):
         if self.rollout_mode == RolloutMode.HYBRID:
             # Call all workers to switch between trainer mode and rollout mode.
@@ -678,8 +682,11 @@ class vLLMReplica(RolloutReplica):
         model_config: HFModelConfig,
         gpus_per_node: int = 8,
         is_reward_model: bool = False,
+        standalone_pool_tag: Optional[str] = None,
     ):
-        super().__init__(replica_rank, config, model_config, gpus_per_node, is_reward_model)
+        super().__init__(
+            replica_rank, config, model_config, gpus_per_node, is_reward_model, standalone_pool_tag
+        )
         self.server_class = ray.remote(vLLMHttpServer)
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:

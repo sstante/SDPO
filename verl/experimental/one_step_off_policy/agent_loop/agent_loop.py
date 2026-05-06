@@ -55,10 +55,13 @@ class OneStepOffAgentLoopManager(AgentLoopManager):
         return output
 
     async def wake_up(self):
-        await asyncio.gather(*[replica.wake_up() for replica in self.rollout_replicas])
+        replicas = self.rollout_replicas + getattr(self, "opponent_rollout_replicas", [])
+        await asyncio.gather(*[replica.wake_up() for replica in replicas])
 
     async def sleep(self):
-        await asyncio.gather(*[replica.sleep() for replica in self.rollout_replicas])
+        replicas = self.rollout_replicas + getattr(self, "opponent_rollout_replicas", [])
+        await asyncio.gather(*[replica.sleep() for replica in replicas])
 
     async def clear_kv_cache(self):
-        await asyncio.gather(*[replica.clear_kv_cache() for replica in self.rollout_replicas])
+        replicas = self.rollout_replicas + getattr(self, "opponent_rollout_replicas", [])
+        await asyncio.gather(*[replica.clear_kv_cache() for replica in replicas])

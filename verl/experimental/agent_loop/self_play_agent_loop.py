@@ -3,17 +3,23 @@
 For each rollout:
   1. Reset the env (deterministic per ``seed``) and pick a *learner role* from
      the dataset row (``extra_info.role`` ∈ {0, 1}).
-  2. Drive both players' moves with the same training-policy LLM. Maintain two
-     independent token buffers, but only the *learner's* buffer is exported as
+  2. Drive the learner with the live training-policy LLM. The opponent uses the
+     same servers as the learner unless a separate policy is configured via
+     ``actor_rollout_ref.rollout.agent.opponent_checkpoint_path`` (fixed) or
+     ``opponent_policy_lag_global_steps`` (loads
+     ``{default_local_dir}/global_step_{step-lag}/actor/huggingface`` and refreshes
+     during training when using vLLM rollout).
+  3. Maintain two independent token buffers, but only the *learner's* buffer is exported as
      the trajectory (response_mask=1 on learner-generated tokens, =0 elsewhere).
-  3. On termination, query the interaction for a scalar reward keyed on the
+  4. On termination, query the interaction for a scalar reward keyed on the
      learner role.
 
-This intentionally emits one trajectory per game; pair the dataset rows by
-duplicating each topic into two rows (role=0, role=1) and giving each its own
-``extra_info.index`` so that GRPO groups rollouts by ``(topic, role)``. That
-choice obviates the need for SPIRAL-style role-conditioned advantage estimation
-while staying fully on-policy for both sides (the opponent IS the live policy).
+Without ``opponent_checkpoint_path`` or ``opponent_policy_lag_global_steps``, both sides use the live policy
+(classic self-play). With either option, only the learner is on-policy for PPO; the opponent is frozen
+between refreshes (lag mode reloads from saved actor checkpoints).
+
+This emits one trajectory per game; pair dataset rows by duplicating each topic into two rows
+(role=0, role=1) with distinct ``extra_info.index`` so GRPO groups rollouts by ``(topic, role)``.
 
 **Full-conversation JSONL** (when ``interaction.full_conversation_log_path`` is
 set and ``log_p_full_conversation`` sets the fraction of **dataset rows** logged): a single
@@ -39,7 +45,7 @@ import json
 import logging
 import math
 import os
-from typing import Any, cast
+from typing import Any, Optional, cast
 from uuid import uuid4
 
 from omegaconf import OmegaConf
@@ -48,6 +54,7 @@ from verl.experimental.agent_loop.agent_loop import (
     AgentLoopBase,
     AgentLoopMetrics,
     AgentLoopOutput,
+    AsyncLLMServerManager,
 )
 from verl.interactions.utils.interaction_registry import get_interaction_class
 from verl.utils.conversation_log import append_log_entry
@@ -73,10 +80,19 @@ def _initialize_interaction(interaction_cfg: dict[str, Any]):
 
 
 class SelfPlayAgentLoop(AgentLoopBase):
-    """Two-player self-play loop where both players are the live training policy."""
+    """Two-player self-play loop: learner uses the live training policy; opponent may use a fixed checkpoint."""
 
-    def __init__(self, trainer_config, server_manager, tokenizer, processor, **kwargs):
+    def __init__(
+        self,
+        trainer_config,
+        server_manager,
+        tokenizer,
+        processor,
+        opponent_server_manager: Optional[AsyncLLMServerManager] = None,
+        **kwargs,
+    ):
         super().__init__(trainer_config, server_manager, tokenizer, processor, **kwargs)
+        self.opponent_server_manager = opponent_server_manager or server_manager
 
         multi_turn = self.config.actor_rollout_ref.rollout.multi_turn
         interaction_cfg = cast(
@@ -323,7 +339,8 @@ class SelfPlayAgentLoop(AgentLoopBase):
                     turn_sampling["stop"] = list(set(existing_stop + stop_strings))
 
                 with simple_timer("generate_sequences", agent_metrics):
-                    output = await self.server_manager.generate(
+                    gen_client = self.server_manager if is_learner else self.opponent_server_manager
+                    output = await gen_client.generate(
                         request_id=request_id,
                         prompt_ids=target_ids,
                         sampling_params=turn_sampling,

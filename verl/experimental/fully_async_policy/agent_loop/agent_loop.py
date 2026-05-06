@@ -79,10 +79,16 @@ class FullyAsyncLLMServerManager(AsyncLLMServerManager):
 @ray.remote
 class FullyAsyncAgentLoopWorker(AgentLoopWorker):
     def __init__(
-        self, config: DictConfig, server_handles: list[ray.actor.ActorHandle], reward_router_address: str = None
+        self,
+        config: DictConfig,
+        server_handles: list[ray.actor.ActorHandle],
+        reward_router_address: str = None,
+        opponent_server_handles: list[ray.actor.ActorHandle] | None = None,
     ):
         self.server_manager = FullyAsyncLLMServerManager(config, server_handles)
-        super().__init__(config, server_handles, reward_router_address)
+        super().__init__(config, server_handles, reward_router_address, opponent_server_handles)
+        if opponent_server_handles:
+            self.opponent_server_manager = FullyAsyncLLMServerManager(config, opponent_server_handles)
         # A shared cancellation event for all agent loops running on this worker.
         self.cancellation_event = asyncio.Event()
 

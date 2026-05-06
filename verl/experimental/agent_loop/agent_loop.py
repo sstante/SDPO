@@ -39,7 +39,7 @@ from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.chat_template import initialize_system_prompt
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
-from verl.utils.fs import copy_to_local
+from verl.utils.fs import copy_to_local, is_non_local
 from verl.utils.model import compute_position_id_with_mask
 from verl.utils.ray_utils import get_event_loop
 from verl.utils.rollout_trace import (
@@ -357,18 +357,25 @@ class AgentLoopWorker:
         config: DictConfig,
         server_handles: list[ray.actor.ActorHandle],
         reward_router_address: str = None,
+        opponent_server_handles: list[ray.actor.ActorHandle] | None = None,
     ):
         """Initialize agent loop manager.
         Args:
             config (DictConfig): YAML config.
             server_handles (List[ray.actor.ActorHandle]): OpenAI compatible LLM server actor handles.
             reward_router_address (str): reward router address.
+            opponent_server_handles: Optional handles for a frozen-policy rollout (e.g. older checkpoint);
+                when set, self-play loops may route opponent moves here instead of the live policy.
         """
         self.config = config
 
         # for recipe to change
         if not hasattr(self, "server_manager"):
             self.server_manager = AsyncLLMServerManager(config, server_handles)
+
+        self.opponent_server_manager = (
+            AsyncLLMServerManager(config, opponent_server_handles) if opponent_server_handles else None
+        )
 
         self.dataset_cls = get_dataset_class(config.data)
         self.reward_router_address = reward_router_address
@@ -522,6 +529,7 @@ class AgentLoopWorker:
                 config=agent_loop_config,
                 trainer_config=DictConfigWrap(config=self.config),
                 server_manager=self.server_manager,
+                opponent_server_manager=self.opponent_server_manager,
                 tokenizer=self.tokenizer,
                 processor=self.processor,
                 dataset_cls=self.dataset_cls,
@@ -906,6 +914,40 @@ async def get_trajectory_info(step, index, validate, training_epoch=None):
     return make_trajectory_info_list(step, index, validate, training_epoch)
 
 
+def resolve_opponent_hf_dir_from_config(config: DictConfig, training_global_step: int, lag: int) -> str:
+    """Directory with HuggingFace actor weights for the opponent at a lagged training step."""
+    agent_cfg = config.actor_rollout_ref.rollout.agent
+    root_c = agent_cfg.get("opponent_checkpoint_root")
+    root = (str(root_c).strip() if root_c is not None else "") or str(config.trainer.default_local_dir)
+    rel_c = agent_cfg.get("opponent_hf_relative_dir")
+    rel = str(rel_c).strip() if rel_c is not None else "actor/huggingface"
+    extra = [p for p in rel.split("/") if p]
+    target_gs = max(0, int(training_global_step) - int(lag))
+    return os.path.join(root, f"global_step_{target_gs}", *extra)
+
+
+def materialize_opponent_hf_dir(source_dir: str) -> Optional[str]:
+    """Return a local filesystem path to opponent weights, or None if not available."""
+    try:
+        if is_non_local(source_dir):
+            local = copy_to_local(source_dir)
+            if local and os.path.isdir(local):
+                return local
+            return None
+        if os.path.isdir(source_dir):
+            return os.path.abspath(source_dir)
+    except Exception as e:
+        logger.debug("Could not materialize opponent HF dir %s: %s", source_dir, e)
+    return None
+
+
+def opponent_source_key(source_dir: str) -> str:
+    """Stable string for comparing opponent checkpoint identity (local vs HDFS)."""
+    if is_non_local(source_dir):
+        return source_dir
+    return os.path.abspath(source_dir)
+
+
 class AgentLoopManager:
     """Agent loop manager that manages a group of agent loop workers."""
 
@@ -966,14 +1008,99 @@ class AgentLoopManager:
             )
             for replica_rank in range(num_replicas)
         ]
+        self.opponent_rollout_replicas = []
+        self.opponent_server_handles = None
+
         if self.worker_group:
             self._run_all([server.init_hybrid(self.worker_group) for server in self.rollout_replicas])
         else:
             self._run_all([server.init_standalone() for server in self.rollout_replicas])
+
+        agent_cfg = self.config.actor_rollout_ref.rollout.agent
+        raw_static = agent_cfg.get("opponent_checkpoint_path")
+        static_path = (str(raw_static).strip() if raw_static is not None else "") or ""
+        raw_lag = agent_cfg.get("opponent_policy_lag_global_steps")
+        opponent_lag: int | None = None
+        if raw_lag is not None:
+            try:
+                opponent_lag = int(raw_lag)
+            except (TypeError, ValueError):
+                opponent_lag = None
+            if opponent_lag is not None and opponent_lag < 0:
+                raise ValueError("actor_rollout_ref.rollout.agent.opponent_policy_lag_global_steps must be >= 0")
+
+        self._opponent_lag = opponent_lag
+        self._opponent_last_source_dir = None
+
+        if static_path and opponent_lag is not None:
+            logger.warning(
+                "Both opponent_checkpoint_path and opponent_policy_lag_global_steps are set; using static path only."
+            )
+            opponent_lag = None
+            self._opponent_lag = None
+
+        opponent_model_path: str | None = None
+        if static_path:
+            opponent_model_path = static_path
+        elif opponent_lag is not None:
+            lag_dir = resolve_opponent_hf_dir_from_config(self.config, 0, opponent_lag)
+            mat = materialize_opponent_hf_dir(lag_dir) if lag_dir else None
+            if mat:
+                opponent_model_path = mat
+                self._opponent_last_source_dir = opponent_source_key(lag_dir)
+            else:
+                opponent_model_path = str(model_config.path)
+
+        if opponent_model_path:
+            opponent_model_config = OmegaConf.create(OmegaConf.to_container(model_config, resolve=True))
+            opponent_model_config.path = opponent_model_path
+            raw_onr = agent_cfg.get("opponent_num_replicas")
+            if raw_onr is not None:
+                opponent_num_replicas = int(raw_onr)
+                if opponent_num_replicas < 1:
+                    raise ValueError("actor_rollout_ref.rollout.agent.opponent_num_replicas must be >= 1")
+            else:
+                opponent_num_replicas = num_replicas
+            self.opponent_rollout_replicas = [
+                self.rollout_replica_class(
+                    replica_rank=replica_rank,
+                    config=rollout_config,
+                    model_config=opponent_model_config,
+                    gpus_per_node=self.config.trainer.n_gpus_per_node,
+                    standalone_pool_tag="opponent",
+                )
+                for replica_rank in range(opponent_num_replicas)
+            ]
+            self._run_all([server.init_standalone() for server in self.opponent_rollout_replicas])
+            self.opponent_server_handles = [server._server_handle for server in self.opponent_rollout_replicas]
+            if static_path:
+                logger.info(
+                    "AgentLoopManager: opponent uses static checkpoint %s (%d standalone replica(s)).",
+                    opponent_model_path,
+                    len(self.opponent_rollout_replicas),
+                )
+            elif opponent_lag is not None:
+                logger.info(
+                    "AgentLoopManager: opponent tracks training with lag=%s steps (HF dir pattern "
+                    "%s/global_step_{step-lag}/%s); reloads weights when new checkpoints exist.",
+                    opponent_lag,
+                    agent_cfg.get("opponent_checkpoint_root") or self.config.trainer.default_local_dir,
+                    agent_cfg.get("opponent_hf_relative_dir") or "actor/huggingface",
+                )
+            if raw_onr is not None:
+                logger.info(
+                    "AgentLoopManager: opponent_num_replicas=%s (learner replicas=%s).",
+                    opponent_num_replicas,
+                    num_replicas,
+                )
+
         self.server_handles = [server._server_handle for server in self.rollout_replicas]
         self.server_addresses = [server._server_address for server in self.rollout_replicas]
 
         print(f"AgentLoopManager: {self.server_addresses}")
+        if self.opponent_server_handles:
+            opp_addrs = [r._server_address for r in self.opponent_rollout_replicas]
+            print(f"AgentLoopManager (opponent): {opp_addrs}")
 
         # Update Prometheus configuration with server addresses
         if rollout_config.prometheus.enable:
@@ -995,8 +1122,46 @@ class AgentLoopManager:
                     scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                         node_id=node_id, soft=True
                     ),
-                ).remote(self.config, self.server_handles, self.reward_router_address)
+                ).remote(
+                    self.config,
+                    self.server_handles,
+                    self.reward_router_address,
+                    getattr(self, "opponent_server_handles", None),
+                )
             )
+
+    def _reload_opponent_vllm_from_hf(self, local_hf_dir: str) -> None:
+        if self.config.actor_rollout_ref.rollout.name != "vllm":
+            logger.warning("Opponent weight refresh is only implemented for rollout.name=vllm; skipping.")
+            return
+        refs = []
+        for rep in self.opponent_rollout_replicas:
+            for srv in rep.servers:
+                refs.append(srv.reload_opponent_weights_from_hf.remote(local_hf_dir))
+        ray.get(refs)
+
+    def _maybe_refresh_opponent_lag_weights(self, training_global_step: int) -> None:
+        lag = getattr(self, "_opponent_lag", None)
+        if lag is None or not self.opponent_rollout_replicas:
+            return
+        src = resolve_opponent_hf_dir_from_config(self.config, training_global_step, lag)
+        src_key = opponent_source_key(src)
+        if self._opponent_last_source_dir == src_key:
+            return
+        local = materialize_opponent_hf_dir(src)
+        if not local:
+            return
+        try:
+            self._reload_opponent_vllm_from_hf(local)
+        except Exception:
+            logger.exception("Failed to refresh opponent weights from %s (local %s)", src, local)
+            return
+        self._opponent_last_source_dir = src_key
+        logger.info(
+            "Opponent policy refreshed from lagged checkpoint %s (training global_step=%s)",
+            src,
+            training_global_step,
+        )
 
     def generate_sequences(self, prompts: DataProto) -> DataProto:
         """Split input batch and dispatch to agent loop workers.
@@ -1007,6 +1172,14 @@ class AgentLoopManager:
         Returns:
             DataProto: Output batch.
         """
+
+        gs = prompts.meta_info.get("global_steps", -1)
+        try:
+            gsi = int(gs) if gs is not None else -1
+        except (TypeError, ValueError):
+            gsi = -1
+        if gsi >= 0:
+            self._maybe_refresh_opponent_lag_weights(gsi)
 
         # Fix for Issue #4147: Always call wake_up() to ensure weight sync
         # The wake_up()/sleep() methods internally check free_cache_engine
@@ -1070,15 +1243,18 @@ class AgentLoopManager:
 
     def wake_up(self):
         """Wake up all rollout replica instances."""
-        self._run_all([replica.wake_up() for replica in self.rollout_replicas])
+        all_replicas = self.rollout_replicas + getattr(self, "opponent_rollout_replicas", [])
+        self._run_all([replica.wake_up() for replica in all_replicas])
 
     def sleep(self):
         """Sleep all rollout replica instances."""
-        self._run_all([replica.sleep() for replica in self.rollout_replicas])
+        all_replicas = self.rollout_replicas + getattr(self, "opponent_rollout_replicas", [])
+        self._run_all([replica.sleep() for replica in all_replicas])
 
     def clear_kv_cache(self):
         """Clear all rollout kv cache, but don`t sleep."""
-        self._run_all([replica.clear_kv_cache() for replica in self.rollout_replicas])
+        all_replicas = self.rollout_replicas + getattr(self, "opponent_rollout_replicas", [])
+        self._run_all([replica.clear_kv_cache() for replica in all_replicas])
 
     def _run_all(self, tasks: list[asyncio.Task]):
         async def run_all():
