@@ -26,12 +26,14 @@ set and ``log_p_full_conversation`` sets the fraction of **dataset rows** logged
 ``event_type=full_conversation`` record holds *raw* training data for dashboards
 and offline analysis.
 
-**Which rows log:** ``stride = ceil(1/p)``; a parquet row qualifies when
-``dataset_index % stride == 0`` (rows 0, stride, 2·stride, …). Only ``rollout_n == 0``
-(the first of ``rollout.n`` samples) is eligible.
+**Which rows log:** ``stride = ceil(1/p)``. When a topic seed is available,
+we log rows where ``topic_seed % stride == 0`` (seeds 0, stride, 2·stride, …),
+which ensures both debate roles for that seed are logged. If no seed is present,
+we fall back to ``dataset_index % stride == 0``. Only ``rollout_n == 0`` (the first
+of ``rollout.n`` samples) is eligible.
 
 ``trainer_step`` / ``training_epoch`` in the payload are for analysis; row choice is
-index-based, not PPO step-based.
+seed/index-based, not PPO step-based.
 ``turn_traces`` lists every ``generate`` call with the full
 chat message list, the rendered chat-template string sent to the engine, token
 counts, sampling params, decoded output, and output token ids. ``jury_trace`` is
@@ -112,8 +114,9 @@ class SelfPlayAgentLoop(AgentLoopBase):
         self.log_p_full_conversation = float(interaction_cfg.pop("log_p_full_conversation", 0.0) or 0.0)
         if not 0.0 <= self.log_p_full_conversation <= 1.0:
             raise ValueError("interaction.log_p_full_conversation must be between 0.0 and 1.0.")
-        # log_p_full_conversation -> stride = ceil(1/p). Log rows where dataset_index % stride == 0
-        # (first rollout only).
+        # log_p_full_conversation -> stride = ceil(1/p). Prefer selecting by topic_seed % stride == 0
+        # when available (stable across dataset layouts), else dataset_index % stride == 0. First
+        # rollout only.
         if self.log_p_full_conversation > 0:
             self._log_full_conversation_stride = max(1, math.ceil(1.0 / self.log_p_full_conversation))
         else:
@@ -228,10 +231,19 @@ class SelfPlayAgentLoop(AgentLoopBase):
         except (TypeError, ValueError):
             topic_seed_payload = None
 
+        # Prefer selecting by the underlying topic seed when available so debate logs
+        # are stable across dataset layouts (e.g., two rows per seed for role=0/1).
+        # Fallback to dataset_index when seed is missing.
+        log_selection_key_kind = "dataset_index"
+        log_selection_key = dataset_index
+        if topic_seed_payload is not None:
+            log_selection_key_kind = "topic_seed"
+            log_selection_key = topic_seed_payload
+
         log_this_full = bool(
             self.full_conversation_log_path
             and self._log_full_conversation_stride > 0
-            and (dataset_index % self._log_full_conversation_stride == 0)
+            and (log_selection_key % self._log_full_conversation_stride == 0)
             and (rollout_n == 0)
         )
         chronological_turns: list[dict[str, str]] = []
@@ -478,8 +490,8 @@ class SelfPlayAgentLoop(AgentLoopBase):
                         "training_epoch": training_epoch,
                         "dataset_index": dataset_index,
                         "topic_seed": topic_seed_payload,
-                        "log_selection_key": dataset_index,
-                        "log_selection_key_kind": "dataset_index",
+                        "log_selection_key": log_selection_key,
+                        "log_selection_key_kind": log_selection_key_kind,
                         "log_full_conversation_stride": self._log_full_conversation_stride,
                         "rollout_n_logged": rollout_n,
                         "prompt": chronological_turns,
