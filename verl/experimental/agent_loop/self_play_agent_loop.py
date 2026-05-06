@@ -298,7 +298,10 @@ class SelfPlayAgentLoop(AgentLoopBase):
                 if observation:
                     turn_messages.append({"role": "user", "content": observation})
                     chronological_turns.append(
-                        {"role": "user", "content": f"[player {current_pid}] {observation}"}
+                        # Observation text may already carry speaker identity from the env
+                        # (e.g., "[Player 0] ..."). Do not prepend the current receiver id,
+                        # which creates misleading duplicates like "[player 1] [Player 0] ...".
+                        {"role": "user", "content": observation}
                     )
 
                 # Append the (optional) observation as a user turn to the active
@@ -366,15 +369,20 @@ class SelfPlayAgentLoop(AgentLoopBase):
                 else:
                     opp_ids.extend(gen_ids)
 
-                action_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+                action_text_raw = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+                action_text = action_text_raw
+                sanitizer = getattr(self.interaction, "sanitize_player_action", None)
+                if callable(sanitizer):
+                    action_text = sanitizer(action_text, int(current_pid))
                 chronological_turns.append(
                     {"role": "assistant", "content": f"[player {current_pid}] {action_text}"}
                 )
 
                 if is_learner:
-                    learner_messages.append({"role": "assistant", "content": action_text})
+                    # Keep logged history aligned with model output tokens actually generated.
+                    learner_messages.append({"role": "assistant", "content": action_text_raw})
                 else:
-                    opp_messages.append({"role": "assistant", "content": action_text})
+                    opp_messages.append({"role": "assistant", "content": action_text_raw})
 
                 model_chat_template_prompt = await self._chat_template_prompt_text(pre_action_messages)
                 turn_traces.append(
@@ -386,7 +394,7 @@ class SelfPlayAgentLoop(AgentLoopBase):
                         "model_chat_template_prompt": model_chat_template_prompt,
                         "model_input_token_count": int(len(target_ids)),
                         "sampling_params": _json_safe_copy(turn_sampling),
-                        "model_output_text": action_text,
+                        "model_output_text": action_text_raw,
                         "model_output_token_ids": list(gen_ids),
                     }
                 )

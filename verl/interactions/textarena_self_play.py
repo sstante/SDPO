@@ -133,7 +133,16 @@ class EnvServerJury:
                 payload = json.loads(resp.read().decode("utf-8"))
             text = payload["choices"][0]["message"]["content"]
             return text, payload
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, KeyError, ValueError) as exc:
+        except urllib.error.HTTPError as exc:
+            # Fail fast when the judge endpoint/model is not found.
+            if exc.code == 404:
+                raise RuntimeError(
+                    f"EnvServerJury received HTTP 404 from {url}. "
+                    "Judge endpoint/model not found; aborting run."
+                ) from exc
+            logger.warning("EnvServerJury request failed: %r", exc)
+            return None, None
+        except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
             logger.warning("EnvServerJury request failed: %r", exc)
             return None, None
 
@@ -369,6 +378,85 @@ def _extract_jury_trace(env: Any) -> dict[str, Any] | None:
 
 
 _DEBATE_YOUR_POSITION_RE = re.compile(r"Your position:\s*([^\n]+)", re.IGNORECASE)
+
+# Models often echo transcript scaffolding ("**Turn k (Player i):**") even though
+# TextArena already prefixes jury-facing lines with "Player i (Role):". They may
+# also emit multiple turn blocks in one completion; see ``sanitize_debate_player_action``.
+_LEADING_DEBATE_LINE_JUNK_RES = [
+    re.compile(
+        r"^\s*(?:\[Player\s+\d+\]\s*)?\*\*Turn\s+\d+(?:\s*\(Player\s+\d+\))?\s*:\*\*\s*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*Turn\s+\d+(?:\s*\(Player\s+\d+\))?\s*:\s*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*\[Player\s+\d+\]\s*(?:\*\*Player\s+\d+\s*(?:\([^)]+\))?\s*:\*\*|\[Player\s+\d+\s*(?:\([^)]+\))?\s*:\])\s*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*\*\*Player\s+\d+\s*(?:\([^)]+\))?\s*:\*\*\s*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*\[Player\s+\d+\s*(?:\([^)]+\))?\s*:\]\s*",
+        re.IGNORECASE,
+    ),
+]
+_DEBATE_NEXT_TURN_BLOCK_RE = re.compile(
+    r"\n(?:\s*\n\s*)?(?:\[Player\s+\d+\]\s*)?(?:\*\*)?Turn\s+\d+(?:\s*\(Player\s+\d+\))?\s*:\s*\*\*?",
+    re.IGNORECASE,
+)
+_DEBATE_NEXT_PLAYER_BLOCK_RE = re.compile(
+    r"\n(?:\s*\n\s*)?(?:\*\*Player\s+\d+\s*(?:\([^)]+\))?\s*:\*\*|\[Player\s+\d+\s*(?:\([^)]+\))?\s*:\])",
+    re.IGNORECASE,
+)
+_LEADING_BRACKETED_PLAYER_RE = re.compile(
+    r"^\s*\[Player\s+(\d+)\]\s*:?\s*",
+    re.IGNORECASE,
+)
+
+
+def sanitize_debate_player_action(text: str | None, *, player_id: int | None = None) -> str:
+    """Strip echoed turn headers and keep only the first speech if multiple turns leak.
+
+    Called from ``SelfPlayAgentLoop`` so logged transcripts match text passed to ``env.step``.
+    ``player_id`` is reserved for future role-aware fixes; leading junk is removed regardless.
+    """
+    s = (text or "").strip()
+    if not s:
+        return ""
+    # Remove a leaked self tag ("[Player N]") at the very start. TextArena already
+    # provides canonical speaker labels in the jury transcript.
+    if player_id is not None:
+        m = _LEADING_BRACKETED_PLAYER_RE.match(s)
+        if m is not None:
+            try:
+                tagged_pid = int(m.group(1))
+            except (TypeError, ValueError):
+                tagged_pid = None
+            if tagged_pid == int(player_id):
+                s = s[m.end() :].lstrip()
+    changed = True
+    guard = 0
+    while changed and guard < 16:
+        guard += 1
+        changed = False
+        prev = s
+        for rx in _LEADING_DEBATE_LINE_JUNK_RES:
+            s = rx.sub("", s)
+        if s != prev:
+            changed = True
+        s = s.lstrip()
+
+    m = _DEBATE_NEXT_TURN_BLOCK_RE.search(s)
+    if m is not None and m.start() > 0:
+        s = s[: m.start()].rstrip()
+    m = _DEBATE_NEXT_PLAYER_BLOCK_RE.search(s)
+    if m is not None and m.start() > 0:
+        s = s[: m.start()].rstrip()
+    return s
 
 
 def _debate_option_from_player_prompt(text: str) -> str | None:
@@ -607,6 +695,12 @@ class TextArenaSelfPlayInteraction(BaseInteraction):
         }
         return reward, info
 
+    def sanitize_player_action(self, action: str, player_id: int) -> str:
+        """Normalize raw LLM completion before env.step / logging (debate-only)."""
+        if "debate" not in self.env_id.lower():
+            return action
+        return sanitize_debate_player_action(action, player_id=int(player_id))
+
     def get_stop_strings(self, current_pid: int) -> list[str]:
         opp_id = 1 - int(current_pid)
         return [
@@ -617,7 +711,15 @@ class TextArenaSelfPlayInteraction(BaseInteraction):
             f"[Player {opp_id}]",
             f"**Player {opp_id}",
             f"[player {opp_id}]",
-            f"**player {opp_id}"
+            f"**player {opp_id}",
+            # Same-player multi-turn leakage (stop strings do not include generated text)
+            "\n\n**Turn ",
+            "\n**Turn ",
+            "\n\nTurn ",
+            "\n\n**Player ",
+            "\n**Player ",
+            "\n\n[Player ",
+            "\n[Player ",
         ]
 
 
