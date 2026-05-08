@@ -19,6 +19,7 @@ We assume package availability won't change during runtime.
 import importlib
 import importlib.util
 import os
+import sys
 import warnings
 from functools import cache, wraps
 from typing import Optional
@@ -97,8 +98,9 @@ def load_module(module_path: str, module_name: Optional[str] = None) -> object:
                     - "file://verl/utils/dataset/rl_dataset.py"
                     - "/path/to/verl/utils/dataset/rl_dataset.py"
         module_name (str, optional):
-            The name of the module to added to ``sys.modules``. If not provided, the module will not be added,
-                thus will not be cached and directly ``import``able.
+            If set, ``sys.modules[module_name]`` must be absent or match this load (see guard below).
+            File loads always install the module under ``spec.name`` before ``exec_module`` so that
+            introspection (e.g. ``inspect.getfile`` on classes) works for dynamically loaded plugins.
     """
     if not module_path:
         return None
@@ -121,20 +123,23 @@ def load_module(module_path: str, module_name: Optional[str] = None) -> object:
             raise ImportError(f"Could not load module from {module_path=}")
 
         module = importlib.util.module_from_spec(spec)
-        try:
-            spec.loader.exec_module(module)
-        except Exception as e:
-            raise RuntimeError(f"Error loading module from {module_path=}") from e
+        entry_name = spec.name
 
         if module_name is not None:
-            import sys
-
             # Avoid overwriting an existing module with a different object.
             if module_name in sys.modules and sys.modules[module_name] is not module:
                 raise RuntimeError(
                     f"Module name '{module_name}' already in `sys.modules` and points to a different module."
                 )
-            sys.modules[module_name] = module
+
+        # Register before exec: if the module name is missing from sys.modules, ``inspect`` cannot
+        # resolve ``__file__`` for heap types defined here (breaks duplicate class detection, etc.).
+        sys.modules[entry_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception as e:
+            sys.modules.pop(entry_name, None)
+            raise RuntimeError(f"Error loading module from {module_path=}") from e
 
     return module
 

@@ -136,8 +136,16 @@ class FullyAsyncvLLMReplica(vLLMReplica):
         model_config: HFModelConfig,
         gpus_per_node: int = 8,
         is_reward_model: bool = False,
+        standalone_pool_tag: Optional[str] = None,
     ):
-        super().__init__(replica_rank, config, model_config, gpus_per_node, is_reward_model)
+        super().__init__(
+            replica_rank,
+            config,
+            model_config,
+            gpus_per_node,
+            is_reward_model,
+            standalone_pool_tag
+        )
         self.server_class = vLLMHttpServerForPartial
 
     async def cancel(self):

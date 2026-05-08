@@ -202,7 +202,11 @@ class vLLMHttpServer:
 
         self.config: RolloutConfig = omega_conf_to_dataclass(config)
         self.model_config: HFModelConfig = omega_conf_to_dataclass(model_config, dataclass_type=HFModelConfig)
-        self.config.max_model_len = get_max_position_embeddings(self.model_config.hf_config)
+        hf_max_len = get_max_position_embeddings(self.model_config.hf_config)
+        configured = self.config.max_model_len
+        self.config.max_model_len = (
+            min(int(configured), int(hf_max_len)) if configured is not None else int(hf_max_len)
+        )
         self.rollout_mode = rollout_mode
         self.workers = workers
 
@@ -550,6 +554,10 @@ class vLLMHttpServer:
             token_ids=token_ids, log_probs=log_probs, routed_experts=routed_experts, stop_reason=stop_reason
         )
 
+    async def reload_opponent_weights_from_hf(self, hf_dir: str) -> None:
+        """Reload all vLLM workers for this server from a local HuggingFace weight directory."""
+        await asyncio.gather(*[worker.sync_load_weights_from_hf_dir.remote(hf_dir) for worker in self.workers])
+
     async def wake_up(self):
         if self.rollout_mode == RolloutMode.HYBRID:
             # Call all workers to switch between trainer mode and rollout mode.
@@ -674,8 +682,11 @@ class vLLMReplica(RolloutReplica):
         model_config: HFModelConfig,
         gpus_per_node: int = 8,
         is_reward_model: bool = False,
+        standalone_pool_tag: Optional[str] = None,
     ):
-        super().__init__(replica_rank, config, model_config, gpus_per_node, is_reward_model)
+        super().__init__(
+            replica_rank, config, model_config, gpus_per_node, is_reward_model, standalone_pool_tag
+        )
         self.server_class = ray.remote(vLLMHttpServer)
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:

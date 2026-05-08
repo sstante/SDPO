@@ -75,6 +75,17 @@ class AgentLoopConfig(BaseConfig):
     # Fully qualified class name for custom AgentLoopManager (e.g., "mypackage.module.MyManager").
     # Security: This class will be dynamically imported via importlib. Only use trusted class paths.
     agent_loop_manager_class: Optional[str] = None
+    # If set, self-play loads this checkpoint on extra standalone rollout replicas (fixed path).
+    opponent_checkpoint_path: Optional[str] = None
+    # Opponent uses actor HF export from global_step_{current - lag} under opponent_checkpoint_root.
+    # Requires periodic actor saves (e.g. trainer.save_freq) and rollout.name=vllm for hot reload.
+    opponent_policy_lag_global_steps: Optional[int] = None
+    opponent_checkpoint_root: Optional[str] = None
+    # Relative to each `global_step_*` directory (FSDP default: actor/huggingface).
+    opponent_hf_relative_dir: str = "actor/huggingface"
+    # Standalone opponent vLLM replica count (GPUs ~= this × tensor_model_parallel_size when TP=1).
+    # If null, matches learner rollout replica count. Use 1 to pin opponent to a single GPU.
+    opponent_num_replicas: Optional[int] = None
 
 
 @dataclass
